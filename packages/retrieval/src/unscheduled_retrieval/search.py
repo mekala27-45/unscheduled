@@ -8,12 +8,14 @@
   scan and a filtered query still returns its limit.
 - exact: the same vectors in a flat NumPy array with exact cosine, the reference the HNSW recall is
   measured against.
-- hybrid: reciprocal rank fusion of the floor and dense document lists, k 60.
+- hybrid: reciprocal rank fusion of the floor and dense top 100 documents, k 60.
 - rerank: the cross-encoder reorders the first 50 chunks of the hybrid list.
 
 Every configuration ranks chunks; the evaluation reads a ranked list of chunks as the list of their
-documents in order of first appearance (documents()). The time condition is visible.VISIBLE_SQL in
-SQL and corpus.visible in NumPy, the same condition the leakage test holds every index to.
+documents in order of first appearance (documents()). A retriever that feeds the fusion is read
+until it holds 100 documents (until_documents), not 100 chunks, because the plan fuses documents
+and one document holds many chunks. The time condition is visible.VISIBLE_SQL in SQL and
+corpus.visible in NumPy, the same condition the leakage test holds every index to.
 """
 
 from __future__ import annotations
@@ -51,6 +53,31 @@ def documents(hits: Sequence[Hit], k: int | None = None) -> list[str]:
             if k is not None and len(seen) == k:
                 break
     return list(seen)
+
+
+def until_documents(
+    fetch: Callable[[int], list[Hit]],
+    wanted: int = FUSED,
+    start: int = FUSED,
+    ceiling: int = 6400,
+) -> list[Hit]:
+    """Chunks from a retriever until they hold the wanted number of documents.
+
+    The chunk limit doubles until the document count is met, the retriever returns fewer chunks
+    than asked for (its matching set is exhausted), or the ceiling is reached. The ceiling keeps
+    one query with many chunks from a few documents from reading the whole corpus; a list that
+    stops there holds fewer documents and the evaluation records that as measured.
+    """
+    if wanted < 1 or start < 1 or ceiling < start:
+        raise ValueError(
+            "until_documents needs wanted and start of at least 1 and a ceiling at start or above"
+        )
+    limit = start
+    while True:
+        hits = fetch(limit)
+        if len(documents(hits)) >= wanted or len(hits) < limit or limit >= ceiling:
+            return hits
+        limit = min(limit * 2, ceiling)
 
 
 def rrf(rankings: Sequence[Sequence[str]], k: int = RRF_K, limit: int = FUSED) -> list[str]:
@@ -276,13 +303,14 @@ class Searcher:
         self.ef_search = ef_search
 
     def __call__(self, query: str, at: datetime, k: int) -> list[Hit]:
-        floor = self.store.floor(query, at) if self.chosen != "dense" else []
         if self.chosen == "floor":
-            return floor[:k]
-        dense = self.store.dense(self.encode(query), at, self.ef_search)
+            return self.store.floor(query, at)[:k]
+        vector = self.encode(query)
         if self.chosen == "dense":
-            return dense[:k]
-        fused = rrf([documents(floor), documents(dense)])
+            return self.store.dense(vector, at, self.ef_search)[:k]
+        floor = until_documents(lambda limit: self.store.floor(query, at, limit=limit))
+        dense = until_documents(lambda limit: self.store.dense(vector, at, self.ef_search, limit=limit))
+        fused = rrf([documents(floor, k=FUSED), documents(dense, k=FUSED)])
         candidates = hybrid_chunks(fused, [floor, dense])
         if self.chosen == "rerank" and self.score is not None:
             scorer = self.score

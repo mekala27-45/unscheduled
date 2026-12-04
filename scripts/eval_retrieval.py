@@ -9,8 +9,10 @@ development query at its day 0:
 
 1. ef_search, the smallest of 40, 80, 160 and 320 whose HNSW recall at 10 against the exact list is
    at least 0.98;
-2. the floor, BM25 where pg_search is installed, dense, exact, hybrid and rerank, each scored at the
-   grain of documents with 2000 paired bootstrap resamples;
+2. the floor, dense, exact, hybrid and rerank, each scored at the grain of documents with 2000
+   paired bootstrap resamples, the hybrid fusing the floor and dense top 100 documents; BM25 is
+   recorded as not run where pg_search is absent, and a host with pg_search stops before any
+   embedding until that configuration is wired;
 3. the choice by the plan's rule, written to config/retrieval.yaml for the agent_points stage;
 4. the index comparison (HNSW against the flat index: recall, latency, bytes), and the chosen
    configuration again without the time condition, to show what leakage would add.
@@ -24,13 +26,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import statistics
 import sys
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -50,6 +54,7 @@ SCHEMA = "retrieval_eval"
 OUT = ROOT / "results" / "retrieval"
 PART = ROOT / "results" / "parts" / "retrieval.json"
 FROZEN = ROOT / "config" / "retrieval.yaml"
+CONFIGURATIONS = ("floor", "dense", "exact", "hybrid", "rerank")
 
 
 def read_corpus(folder: Path) -> tuple[dict[str, Any], pl.DataFrame, pl.DataFrame]:
@@ -84,11 +89,170 @@ def overlap(found: list[search.Hit], exact: list[search.Hit], k: int = 10) -> fl
     return len(reference & {c for c, _, _ in found[:k]}) / len(reference) if reference else 1.0
 
 
+def preflight(database_url: str) -> None:
+    """Stop before embedding on a host whose pg_search would need the BM25 configuration wired.
+
+    The connection string is never printed. A short connection here also proves the database
+    answers before the long embedding step starts.
+    """
+    try:
+        with psycopg.connect(database_url) as conn:
+            available = search.Store(conn, SCHEMA).bm25_available()
+    except psycopg.Error as error:
+        raise SystemExit(
+            f"eval: the database did not answer the preflight check ({type(error).__name__})"
+        ) from error
+    if available:
+        raise SystemExit("eval: pg_search is installed on this Postgres; wire BM25 before scoring here")
+
+
+def _finite(value: Any) -> TypeGuard[float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _latency_ok(value: Any) -> bool:
+    latency = _as_dict(value)
+    return all(_finite(latency.get(key)) and float(latency[key]) >= 0 for key in ("p50", "p95"))
+
+
+def _interval_problems(where: str, entry: Any) -> list[str]:
+    if not isinstance(entry, dict):
+        return [f"{where} is missing"]
+    problems: list[str] = []
+    for metric in metrics.METRICS:
+        row = entry.get(metric)
+        if not isinstance(row, dict):
+            problems.append(f"{where}.{metric} is missing")
+            continue
+        n = row.get("n")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            problems.append(f"{where}.{metric}.n is not a count")
+            continue
+        if n == 0:
+            if metric != "advisory_recall_at_10":
+                problems.append(f"{where}.{metric} has no queries")
+            continue
+        if not all(_finite(row.get(key)) for key in ("mean", "low", "high")):
+            problems.append(f"{where}.{metric} is not finite")
+        elif float(row["low"]) > float(row["high"]):
+            problems.append(f"{where}.{metric} interval is inverted")
+    return problems
+
+
+def validate(record: dict[str, Any]) -> None:
+    """The records hold every number the checklist line claims, or nothing is written.
+
+    This reads the measured record back against the plan: the development window only, every
+    configuration paired with the floor, the reranker paired with hybrid, the choice the rule
+    makes from the recorded intervals, the ef_search the sweep rule makes, the leakage contrast,
+    and the index comparison against the exact list.
+    """
+    problems: list[str] = []
+    ev = _as_dict(record.get("eval"))
+    ix = _as_dict(record.get("index"))
+    if not ev or not ix:
+        raise ValueError("retrieval record needs eval and index records")
+    if ev.get("result") != "pass" or ix.get("result") != "pass":
+        problems.append("eval and index results must both pass")
+    if ev.get("phase") != 3 or ev.get("window") != "development":
+        problems.append("the evaluation must be phase 3 on the development window")
+    queries = _as_dict(ev.get("queries"))
+    if not isinstance(queries.get("development"), int) or queries["development"] < 1:
+        problems.append("the development query count is missing")
+    corpus = _as_dict(ev.get("corpus"))
+    if not corpus.get("content_digest") or not isinstance(corpus.get("chunks"), int) or corpus["chunks"] < 1:
+        problems.append("the corpus digest and chunk count are missing")
+    models = _as_dict(ev.get("models"))
+    for name in ("embedding", "reranker"):
+        model = _as_dict(models.get(name))
+        digests = _as_dict(model.get("sha256"))
+        if not model.get("id") or not model.get("revision") or not digests or not all(digests.values()):
+            problems.append(f"the {name} model pin and digests are missing")
+    bm25 = _as_dict(ev.get("bm25"))
+    if bm25.get("run") is not False or not bm25.get("reason"):
+        problems.append("the BM25 outcome and its reason are missing")
+
+    configurations = _as_dict(ev.get("configurations"))
+    if set(configurations) != set(CONFIGURATIONS):
+        problems.append("the configurations must be floor, dense, exact, hybrid and rerank")
+    for name in CONFIGURATIONS:
+        entry = configurations.get(name)
+        problems.extend(_interval_problems(f"configurations.{name}", entry))
+        if name != "floor" and isinstance(entry, dict):
+            problems.extend(
+                _interval_problems(f"configurations.{name}.minus_floor", entry.get("minus_floor"))
+            )
+    rerank = _as_dict(configurations.get("rerank"))
+    problems.extend(_interval_problems("configurations.rerank.minus_hybrid", rerank.get("minus_hybrid")))
+
+    choice = _as_dict(ev.get("choice"))
+    if choice.get("chosen") not in metrics.SIMPLER:
+        problems.append("the chosen configuration is missing")
+    elif not problems:
+        try:
+            expected = metrics.choose(configurations)["chosen"]
+        except (KeyError, TypeError, ValueError):
+            problems.append("the choice cannot be read back from the recorded intervals")
+        else:
+            if expected != choice["chosen"]:
+                problems.append(f"the recorded choice {choice['chosen']} is not the rule choice {expected}")
+    leakage = _as_dict(ev.get("leakage"))
+    if leakage.get("configuration") != choice.get("chosen"):
+        problems.append("the leakage contrast must rerun the chosen configuration")
+    later = leakage.get("later_documents_in_top_10")
+    if not isinstance(later, int) or isinstance(later, bool) or later < 0:
+        problems.append("the leakage later document count is missing")
+    problems.extend(
+        _interval_problems("leakage.without_time_condition", leakage.get("without_time_condition"))
+    )
+
+    sweep = _as_dict(ix.get("ef_search_sweep"))
+    recalls: dict[int, float] = {}
+    for ef in EF_SEARCH:
+        row = _as_dict(sweep.get(str(ef)))
+        recall = row.get("recall_at_10_vs_exact")
+        if not _finite(recall) or not 0.0 <= float(recall) <= 1.0:
+            problems.append(f"the ef_search sweep at {ef} has no recall against exact")
+        else:
+            recalls[ef] = float(recall)
+        if not _latency_ok(row.get("latency_ms")):
+            problems.append(f"the ef_search sweep at {ef} has no latency")
+    passing = [ef for ef in EF_SEARCH if recalls.get(ef, 0.0) >= INDEX_RECALL]
+    expected_ef = passing[0] if passing else EF_SEARCH[-1]
+    if ev.get("ef_search") != expected_ef or ix.get("ef_search") != expected_ef:
+        problems.append(f"ef_search must be {expected_ef} by the sweep rule")
+    compared = _as_dict(ix.get("compared"))
+    for name in ("hnsw", "flat", "floor", "rerank"):
+        if not isinstance(compared.get(name), dict):
+            problems.append(f"the index comparison is missing {name}")
+    hnsw = _as_dict(compared.get("hnsw"))
+    flat = _as_dict(compared.get("flat"))
+    if hnsw.get("recall_at_10_vs_exact") != recalls.get(expected_ef):
+        problems.append("the HNSW recall must match the chosen ef_search sweep row")
+    if flat.get("recall_at_10_vs_exact") != 1.0:
+        problems.append("the flat index is the exact reference and must recall 1.0")
+    for name, row in (("hnsw", hnsw), ("flat", flat)):
+        if not isinstance(row.get("bytes"), int) or row["bytes"] < 1:
+            problems.append(f"the {name} index byte count is missing")
+        if not _latency_ok(row.get("latency_ms")):
+            problems.append(f"the {name} latency is missing")
+    environment = _as_dict(ix.get("environment"))
+    if not environment.get("postgres") or not environment.get("pgvector"):
+        problems.append("the Postgres and pgvector versions are missing")
+    if problems:
+        raise ValueError("retrieval record does not hold: " + "; ".join(problems))
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     manifest, chunks, queries = read_corpus(args.corpus)
     dev = queries.filter(pl.col("window") == "development").sort("cve_id")
     if dev.height == 0:
         raise SystemExit("eval: the corpus has no development queries")
+    preflight(args.database_url)
     pins = embed.pins(ROOT)
     emb = embed.fetch(
         pins["embedding"]["id"],
@@ -127,7 +291,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         store.load(chunks, chunk_vectors)
         built = store.index()
         sizes = store.sizes()
-        bm25 = store.bm25_available()
         server = conn.execute("show server_version").fetchone()
         pgvector = conn.execute("select extversion from pg_extension where extname = 'vector'").fetchone()
         flat = search.Flat(chunks, chunk_vectors)
@@ -138,16 +301,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         rows = list(dev.iter_rows(named=True))
         floor_hits: list[list[search.Hit]] = []
         exact_hits: list[list[search.Hit]] = []
-        timing: dict[str, list[float]] = {"floor": [], "exact": [], "rerank": []}
+        timing: dict[str, list[float]] = {"floor": [], "dense": [], "exact": [], "rerank": []}
         by_ef: dict[int, list[list[search.Hit]]] = {ef: [] for ef in EF_SEARCH}
         ef_timing: dict[int, list[float]] = {ef: [] for ef in EF_SEARCH}
         for i, q in enumerate(rows):
             at = q["day0"]
             t0 = time.perf_counter()
-            floor_hits.append(store.floor(q["query"], at))
+            floor_hits.append(search.until_documents(partial(store.floor, q["query"], at)))
             timing["floor"].append(time.perf_counter() - t0)
             t0 = time.perf_counter()
-            exact_hits.append(flat.search(query_vectors[i], at))
+            exact_hits.append(search.until_documents(partial(flat.search, query_vectors[i], at)))
             timing["exact"].append(time.perf_counter() - t0)
             for ef in EF_SEARCH:
                 t0 = time.perf_counter()
@@ -160,7 +323,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         }
         passing = [ef for ef in EF_SEARCH if sweep[ef] >= INDEX_RECALL]
         ef_search = passing[0] if passing else EF_SEARCH[-1]
-        dense_hits = by_ef[ef_search]
+        # The sweep reads chunk lists against the exact chunk list. The configurations read
+        # documents, so the chosen ef_search is read again until it holds 100 documents.
+        dense_hits: list[list[search.Hit]] = []
+        for i, q in enumerate(rows):
+            at = q["day0"]
+            t0 = time.perf_counter()
+            dense_hits.append(search.until_documents(partial(store.dense, query_vectors[i], at, ef_search)))
+            timing["dense"].append(time.perf_counter() - t0)
 
         def ranked(name: str, floor: list[search.Hit], dense: list[search.Hit], query: str) -> list[str]:
             """The documents a configuration returns for one query, in order."""
@@ -168,7 +338,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 return search.documents(floor)
             if name == "dense":
                 return search.documents(dense)
-            fused = search.rrf([search.documents(floor), search.documents(dense)])
+            fused = search.rrf(
+                [search.documents(floor, k=search.FUSED), search.documents(dense, k=search.FUSED)]
+            )
             if name == "hybrid":
                 return fused
             candidates = search.hybrid_chunks(fused, [floor, dense])
@@ -176,9 +348,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 search.rerank(candidates, texts, lambda passages: cross.score(query, passages))
             )
 
-        docs: dict[str, list[list[str]]] = {
-            name: [] for name in ("floor", "dense", "exact", "hybrid", "rerank")
-        }
+        docs: dict[str, list[list[str]]] = {name: [] for name in CONFIGURATIONS}
         for i, q in enumerate(rows):
             docs["floor"].append(ranked("floor", floor_hits[i], dense_hits[i], q["query"]))
             docs["dense"].append(ranked("dense", floor_hits[i], dense_hits[i], q["query"]))
@@ -205,16 +375,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         untimed: list[dict[str, float]] = []
         later = 0
         for i, q in enumerate(rows):
-            floor_all = store.floor(q["query"], q["day0"], timed=False)
-            dense_all = store.dense(query_vectors[i], q["day0"], ef_search, timed=False)
+            floor_all = search.until_documents(partial(store.floor, q["query"], q["day0"], timed=False))
+            dense_all = search.until_documents(
+                partial(store.dense, query_vectors[i], q["day0"], ef_search, timed=False)
+            )
             found = ranked(choice["chosen"], floor_all, dense_all, q["query"])
             visible_then = set(flat.docs[flat.mask(q["day0"])].tolist())
             later += sum(1 for d in found[:10] if d not in visible_then)
             untimed.append(metrics.per_query(found, q["relevant"], q["relevant_advisories"]))
 
     leak = metrics.summarize({"floor": scored[choice["chosen"]], "untimed": untimed}, draws)["untimed"]
-    if bm25:
-        raise SystemExit("eval: pg_search is installed on this Postgres; wire BM25 before scoring here")
     measured_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     environment = {
         "python": platform.python_version(),
@@ -270,7 +440,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "compared": {
             "hnsw": {
                 "recall_at_10_vs_exact": sweep[ef_search],
-                "latency_ms": ms(ef_timing[ef_search]),
+                "latency_ms": ms(timing["dense"]),
                 "bytes": sizes["chunk_hnsw"],
             },
             "flat": {"recall_at_10_vs_exact": 1.0, "latency_ms": ms(timing["exact"]), "bytes": flat.bytes},
@@ -282,7 +452,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "environment": environment,
         "result": "pass",
     }
-    return {"eval": eval_record, "index": index_record}
+    record = {"eval": eval_record, "index": index_record}
+    validate(record)
+    return record
 
 
 def frozen(record: dict[str, Any]) -> dict[str, Any]:
