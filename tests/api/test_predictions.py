@@ -268,6 +268,8 @@ def test_predict_scores_a_description_under_the_budget(make_services: Any, tmp_p
     assert 0.0 <= values["exploitation"]["detail"]["percentile"] <= 100.0
     assert "never NVD values" in answer["note"]
     assert response.headers["X-Budget-Remaining"].isdigit()
+    timing_parts = [part.split(";")[0] for part in response.headers["Server-Timing"].split(", ")]
+    assert timing_parts == ["budget", "score", "app"]
     # The same text twice gives the same answer; a short description is refused.
     again = client.post("/v1/predict", json=body).json()
     assert again["values"] == answer["values"]

@@ -26,7 +26,8 @@ def test_the_web_origin_is_allowed_and_sees_the_data_version() -> None:
     response = client().get("/health", headers={"origin": "https://unscheduled-triage.vercel.app"})
     assert response.headers["access-control-allow-origin"] == "https://unscheduled-triage.vercel.app"
     exposed = response.headers["access-control-expose-headers"].lower()
-    assert "x-data-version" in exposed and "x-budget-remaining" in exposed
+    assert "x-data-version" in exposed
+    assert "x-budget-remaining" in exposed and "server-timing" in exposed
 
 
 def test_the_preflight_for_an_upload_from_the_web_passes() -> None:

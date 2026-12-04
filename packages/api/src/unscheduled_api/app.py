@@ -60,6 +60,7 @@ from unscheduled_api import (
     migrate,
     openapi,
     predictions,
+    timing,
 )
 from unscheduled_api.budget import LOOKUPS, MATCHES, TRIAGE, client_address
 from unscheduled_api.problems import MEDIA_TYPE, FieldError, ProblemError
@@ -290,6 +291,13 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
     async def stamp(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         started = time.perf_counter()
         response = await call_next(request)
+        elapsed = timing.elapsed_ms(started, time.perf_counter())
+        parts: list[tuple[str, float]] = list(getattr(request.state, "timings", []))
+        parts.append(("app", elapsed))
+        value = timing.header(parts)
+        if value:
+            existing = response.headers.get("Server-Timing")
+            response.headers["Server-Timing"] = f"{existing}, {value}" if existing else value
         response.headers.setdefault("X-Data-Version", await run_in_threadpool(svc.label))
         route = request.scope.get("route")
         client = getattr(request.state, "client", None)
@@ -298,7 +306,7 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
             method=request.method,
             route=getattr(route, "path", None) or "unmatched",
             status=response.status_code,
-            ms=round((time.perf_counter() - started) * 1000.0, 1),
+            ms=round(elapsed, 1),
             client=client[:8] if isinstance(client, str) else None,
         )
         return response
@@ -308,7 +316,13 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
         allow_origins=list(svc.settings.cors_origins),
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Accept", "Authorization"],
-        expose_headers=["X-Data-Version", "X-Budget-Limit", "X-Budget-Remaining", "Retry-After"],
+        expose_headers=[
+            "X-Data-Version",
+            "X-Budget-Limit",
+            "X-Budget-Remaining",
+            "Retry-After",
+            "Server-Timing",
+        ],
         max_age=600,
     )
 
@@ -755,16 +769,22 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
                 "payload-too-large", f"a prediction request is at most {PREDICT_MAX_BYTES} bytes"
             )
         budget = svc.require_budget()
+        budget_started = time.perf_counter()
         try:
             client, used, allowed = await run_in_threadpool(budget.charge, client_address(request), LOOKUPS)
         except sa.exc.SQLAlchemyError as err:
             raise database_problem(err) from err
+        request.state.timings = [("budget", timing.elapsed_ms(budget_started, time.perf_counter()))]
         request.state.client = client
         response.headers.update(
             {"X-Budget-Limit": str(allowed), "X-Budget-Remaining": str(max(allowed - used, 0))}
         )
         made_at = datetime.now(UTC).replace(microsecond=0)
-        values = await run_in_threadpool(svc.scorer.score, body, made_at)
+        score_started = time.perf_counter()
+        try:
+            values = await run_in_threadpool(svc.scorer.score, body, made_at)
+        finally:
+            request.state.timings.append(("score", timing.elapsed_ms(score_started, time.perf_counter())))
         return PredictResponse(
             statement=svc.statement,
             data_version=svc.label(),
