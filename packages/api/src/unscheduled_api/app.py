@@ -784,9 +784,7 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
         try:
             values = await run_in_threadpool(svc.scorer.score, body, made_at)
         finally:
-            request.state.timings.append(
-                ("score", timing.elapsed_ms(score_started, time.perf_counter()))
-            )
+            request.state.timings.append(("score", timing.elapsed_ms(score_started, time.perf_counter())))
         return PredictResponse(
             statement=svc.statement,
             data_version=svc.label(),
