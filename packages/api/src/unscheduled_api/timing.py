@@ -23,7 +23,7 @@ def elapsed_ms(started: float, finished: float) -> float:
 def header(parts: Iterable[tuple[str, float]]) -> str:
     """The header value for named parts. A name outside the fixed shape, or a duration that is
     not a finite number, is left out rather than written into a response header."""
-    entries = []
+    entries: list[str] = []
     for name, duration in parts:
         if NAME.match(name) and math.isfinite(duration):
             entries.append(f"{name};dur={max(duration, 0.0):.1f}")

@@ -292,7 +292,7 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
         started = time.perf_counter()
         response = await call_next(request)
         elapsed = timing.elapsed_ms(started, time.perf_counter())
-        parts = list(getattr(request.state, "timings", []))
+        parts: list[tuple[str, float]] = list(getattr(request.state, "timings", []))
         parts.append(("app", elapsed))
         value = timing.header(parts)
         if value:
@@ -316,7 +316,13 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
         allow_origins=list(svc.settings.cors_origins),
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Accept", "Authorization"],
-        expose_headers=["X-Data-Version", "X-Budget-Limit", "X-Budget-Remaining", "Retry-After", "Server-Timing"],
+        expose_headers=[
+            "X-Data-Version",
+            "X-Budget-Limit",
+            "X-Budget-Remaining",
+            "Retry-After",
+            "Server-Timing",
+        ],
         max_age=600,
     )
 
@@ -778,7 +784,9 @@ def create_app(services: Services | None = None, *, settings: Settings | None = 
         try:
             values = await run_in_threadpool(svc.scorer.score, body, made_at)
         finally:
-            request.state.timings.append(("score", timing.elapsed_ms(score_started, time.perf_counter())))
+            request.state.timings.append(
+                ("score", timing.elapsed_ms(score_started, time.perf_counter()))
+            )
         return PredictResponse(
             statement=svc.statement,
             data_version=svc.label(),
