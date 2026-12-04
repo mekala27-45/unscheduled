@@ -211,8 +211,8 @@ phase3:
   - n: 5
     text: "Retrieval measured against its lexical floor with paired intervals; pgvector compared with the file index"
     evidence:
-      - results/retrieval/eval.json
-      - results/retrieval/index.json
+      - {file: results/retrieval/eval.json, equals: {result: pass, window: development}, has: [[configurations, floor], [configurations, dense, minus_floor], [configurations, hybrid, minus_floor], [configurations, rerank, minus_hybrid], [choice, chosen], [leakage, configuration], [corpus, content_digest]]}
+      - {file: results/retrieval/index.json, equals: {result: pass}, has: [[ef_search_sweep], [compared, hnsw], [compared, flat]]}
   - n: 6
     text: "The router with budgets, fallbacks, the no model floor and replays; no live call in CI"
     evidence:

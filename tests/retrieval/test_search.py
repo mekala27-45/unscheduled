@@ -34,6 +34,66 @@ def test_a_chunk_list_is_read_as_its_documents_in_order_of_first_appearance() ->
     assert search.documents(hits, k=2) == ["a", "b"]
 
 
+def test_until_documents_reads_chunks_until_the_document_count_is_met() -> None:
+    calls: list[int] = []
+
+    def fetch(limit: int) -> list[search.Hit]:
+        calls.append(limit)
+        return [(f"c{i}", f"d{i // 2}", 1.0) for i in range(limit)]
+
+    hits = search.until_documents(fetch, wanted=100)
+    assert calls == [100, 200]
+    assert len(search.documents(hits)) == 100
+
+
+def test_until_documents_stops_when_the_retriever_is_exhausted_or_at_the_ceiling() -> None:
+    exhausted = search.until_documents(lambda limit: [("c1", "a", 1.0)], wanted=100)
+    assert exhausted == [("c1", "a", 1.0)]
+    calls: list[int] = []
+
+    def fetch(limit: int) -> list[search.Hit]:
+        calls.append(limit)
+        return [(f"c{i}", "same", 1.0) for i in range(limit)]
+
+    hits = search.until_documents(fetch, wanted=100, start=100, ceiling=400)
+    assert calls == [100, 200, 400]
+    assert search.documents(hits) == ["same"]
+    with pytest.raises(ValueError, match="until_documents"):
+        search.until_documents(fetch, wanted=0)
+
+
+def test_the_searcher_fuses_the_top_hundred_documents_of_each_retriever() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.floor_limits: list[int] = []
+            self.dense_limits: list[int] = []
+
+        def floor(self, query: str, at: datetime, limit: int = 100) -> list[search.Hit]:
+            self.floor_limits.append(limit)
+            return [(f"f{i}", f"floor-{i // 2}", 1.0) for i in range(limit)]
+
+        def dense(
+            self, vector: np.ndarray, at: datetime, ef_search: int, limit: int = 100
+        ) -> list[search.Hit]:
+            self.dense_limits.append(limit)
+            return [(f"d{i}", f"dense-{i // 2}", 1.0) for i in range(limit)]
+
+    store = Store()
+    searcher = search.Searcher(
+        "hybrid",
+        store,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        lambda query: np.zeros(384, dtype=np.float32),
+        None,
+        {},
+        ef_search=40,
+    )
+    hits = searcher("archive extractor", T, k=10)
+    assert store.floor_limits == [100, 200]
+    assert store.dense_limits == [100, 200]
+    assert len(hits) == 10
+
+
 def test_reciprocal_rank_fusion_adds_the_ranks_and_breaks_ties_by_id() -> None:
     fused = search.rrf([["a", "b", "c"], ["b", "d"]], k=60)
     assert fused[0] == "b" and set(fused) == {"a", "b", "c", "d"}
