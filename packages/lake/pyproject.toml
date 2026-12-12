@@ -11,7 +11,7 @@ dependencies = [
   "duckdb==2.0.0",
   "polars>=2.1",
   "pyarrow>=20.0",
-  "dbt-core==1.12.6",
+  "dbt-core==1.12.7",
   "dbt-duckdb==1.11.1",
   "cvss==3.6",
   "univers==32.0.1",

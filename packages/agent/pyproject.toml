@@ -7,7 +7,7 @@ license = "Apache-2.0"
 # Pinned by the rule in config/agent.yaml: the newest release at least 14 days old on 16 November.
 dependencies = [
   "unscheduled-core",
-  "langgraph==1.2.19",
+  "langgraph==1.2.22",
   "langgraph-checkpoint-postgres==3.2.0",
   "langchain-core==1.7.4",
   "psycopg[binary]>=3.3",
