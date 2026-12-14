@@ -9,6 +9,13 @@ version only when the state holds none, a warning says actively exploited only w
 listing or exploit code known by then, and the member states are not known unless a source names
 them.
 
+A real citation can still be misused, so the check binds three things, not one. The cited section
+must play the role the field asserts: a fixed version is read from the fixed in role on the matched
+package line of the affected section, never from an introduced version or another package, and a KEV
+fact is read from its own line of the entry. The sentence a person reads must state the verified
+value and name no other version, date or CVE than the typed facts hold. The fields of the draft
+itself must match its verified claims and the typed facts, steps and evidence included.
+
 A citation that fails is removed, and a claim left with no citation is removed. The draft that goes on
 is the verified one, and its sha256 is the hash an approval must name (C7). A draft is blocked when
 what it states in its fields is not what its verified claims hold: a plan whose fixed version or
@@ -33,6 +40,37 @@ from unscheduled_agent.schemas import STATE, Citation, Claim, Draft, EarlyWarnin
 ACTIVELY = "actively exploited"
 NO_EVIDENCE = "no evidence of exploitation"
 NOT_KNOWN = "not known"
+
+# The sections that can hold each field, by role. An absence (no fixed version, member states not
+# known) and a customer fact (the installed version) cannot be held by a document at all.
+STATE_SECTIONS: dict[str, frozenset[str]] = {
+    "product": frozenset({"product"}),
+    "component": frozenset({"component"}),
+    "installed_version": frozenset({"installed_version"}),
+    "fixed_version": frozenset({"fixed_versions"}),
+    "no_fixed_version": frozenset({"fixed_versions"}),
+    "vulnerability": frozenset({"cve_id", "description"}),
+    "exploitation": frozenset({"exploits", "kev"}),
+    "exploitation_evidence": frozenset({"exploits", "kev"}),
+    "member_states": frozenset({"member_states"}),
+    "action": frozenset({"fixed_versions"}),
+}
+DOCUMENT_SECTIONS: dict[str, frozenset[str]] = {
+    "product": frozenset({"entry", "summary", "details", "description"}),
+    "component": frozenset({"affected", "summary", "details", "description"}),
+    "installed_version": frozenset(),
+    "fixed_version": frozenset({"affected"}),
+    "no_fixed_version": frozenset(),
+    "vulnerability": frozenset({"entry", "summary", "details", "description"}),
+    "exploitation": frozenset({"entry"}),
+    "exploitation_evidence": frozenset({"entry"}),
+    "member_states": frozenset(),
+    "action": frozenset({"affected"}),
+}
+# Tokens a sentence can assert by naming them: a CVE, a date, or a dotted version.
+_TOKENS = re.compile(
+    r"CVE-\d{4}-\d{4,}|\d{4}-\d{2}-\d{2}|\d+(?:\.\d+)+(?:[-+][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+)
 
 
 @dataclass(frozen=True)
@@ -75,7 +113,9 @@ class Failure:
     field: str
     source: str
     section: str
-    reason: str  # missing_source, unknown_at_run_time, no_such_section, not_in_source, state_mismatch
+    # missing_source, unknown_at_run_time, no_such_section, not_in_source, state_mismatch,
+    # field_mismatch (the section does not play the role the field asserts), text_mismatch
+    reason: str
 
 
 @dataclass
@@ -109,6 +149,45 @@ def draft_sha256(draft: Draft) -> str:
     return sha256_text(canonical_json(draft.model_dump(mode="json")))
 
 
+def _known_tokens(facts: Facts) -> set[str]:
+    """Every CVE, date and version a sentence may name: the ones the typed facts hold."""
+    known = {facts.cve_id, facts.as_of.date().isoformat()}
+    if facts.installed_version:
+        known.add(facts.installed_version)
+    known.update(f.version for f in facts.fixed_versions)
+    if facts.kev:
+        known.add(facts.kev.listed_at.date().isoformat())
+        if facts.kev.date_added:
+            known.add(facts.kev.date_added.isoformat())
+    known.update(s.first_seen.date().isoformat() for s in facts.exploits)
+    return known
+
+
+def _foreign_tokens(text: str, facts: Facts, value: str | None = None) -> list[str]:
+    known = _known_tokens(facts)
+    if value:
+        known.add(value)
+    return sorted({t for t in _TOKENS.findall(text) if t not in known and not (value and t in value)})
+
+
+def _text_holds(claim: Claim, facts: Facts) -> bool:
+    """The sentence a person reads states the verified value and names nothing foreign.
+
+    Three fields state a conclusion, so their sentence states the conclusion in words instead of
+    copying the value: no fixed version, member states not known, and no evidence of exploitation.
+    """
+    if _foreign_tokens(claim.text, facts, claim.value):
+        return False
+    lowered = claim.text.lower()
+    if claim.field == "no_fixed_version":
+        return any(p in lowered for p in ("no source", "no fixed version", "none is known", "not known"))
+    if claim.field == "member_states" and claim.value == NOT_KNOWN:
+        return NOT_KNOWN in lowered or "no source names" in lowered
+    if claim.field == "exploitation" and claim.value == NO_EVIDENCE:
+        return NO_EVIDENCE in lowered or "not known to be exploited" in lowered
+    return holds(claim.text, claim.value)
+
+
 def _state_values(facts: Facts) -> dict[str, Callable[[], list[str]]]:
     return {
         "cve_id": lambda: [facts.cve_id],
@@ -135,11 +214,41 @@ def _version_at(
     return (known[-1], "") if known else (None, "unknown_at_run_time")
 
 
-def _check(claim: Claim, citation: Citation, facts: Facts, documents: Documents) -> str | None:
+def _role_holds(claim: Claim, section: str, text: str, facts: Facts) -> bool:
+    """The value appears in the role the field asserts, not merely somewhere in the section."""
+    lines = text.split("\n")
+    if claim.field in ("fixed_version", "action"):
+        # The affected section, one line a package: ecosystem/name, then from A fixed in B.
+        # The value must be a B on the matched package line, never an A or another package fix.
+        if facts.component:
+            lines = [
+                line
+                for line in lines
+                if line.startswith(f"{facts.component}: ") or f"/{facts.component}: " in line
+            ]
+        return any(holds(line, f"fixed in {claim.value}") for line in lines)
+    if claim.field == "component" and section == "affected":
+        return any(holds(line.split(": ", 1)[0], claim.value) for line in lines)
+    if section == "entry":
+        # A KEV entry: the name, then Product, Added to KEV on, and ransomware lines.
+        if claim.field == "product":
+            return any(line.startswith("Product:") and holds(line, claim.value) for line in lines)
+        if claim.field == "vulnerability":
+            return bool(lines) and holds(lines[0], claim.value)
+        if claim.field == "exploitation_evidence":
+            return any(holds(line, f"Added to KEV on {claim.value}") for line in lines)
+    return holds(text, claim.value)
+
+
+def _check_citation(claim: Claim, citation: Citation, facts: Facts, documents: Documents) -> str | None:
     """None when the citation holds the claim, else the reason it does not."""
     at = facts.as_of
     if citation.source == STATE:
         section = citation.section
+        if section not in _state_values(facts) and section != "member_states":
+            return "no_such_section"
+        if section not in STATE_SECTIONS[claim.field]:
+            return "field_mismatch"
         if claim.field == "no_fixed_version":
             return (
                 None
@@ -167,22 +276,33 @@ def _check(claim: Claim, citation: Citation, facts: Facts, documents: Documents)
         return reason
     if version.withdrawn is not None and version.withdrawn <= at:
         return "unknown_at_run_time"
-    if claim.field == "exploitation":
-        listed = citation.source.startswith("kev:") and citation.source.removeprefix("kev:") == facts.cve_id
-        return None if claim.value == ACTIVELY and listed else "not_in_source"
     text = version.sections.get(citation.section)
     if text is None:
         return "no_such_section"
-    return None if holds(text, claim.value) else "not_in_source"
+    if citation.section not in DOCUMENT_SECTIONS[claim.field]:
+        return "field_mismatch"
+    if claim.field == "exploitation":
+        listed = citation.source.startswith("kev:") and citation.source.removeprefix("kev:") == facts.cve_id
+        return None if claim.value == ACTIVELY and listed else "not_in_source"
+    return None if _role_holds(claim, citation.section, text, facts) else "not_in_source"
 
 
-def _blocked(draft: Draft, verified: Sequence[Claim]) -> list[str]:
+def _check(claim: Claim, citation: Citation, facts: Facts, documents: Documents) -> str | None:
+    reason = _check_citation(claim, citation, facts, documents)
+    if reason is not None:
+        return reason
+    return None if _text_holds(claim, facts) else "text_mismatch"
+
+
+def _blocked(draft: Draft, verified: Sequence[Claim], facts: Facts) -> list[str]:
     by_field: dict[str, set[str]] = {}
     for c in verified:
         by_field.setdefault(c.field, set()).add(c.value)
     reasons: list[str] = []
     if not verified:
         reasons.append("no claim of the draft could be verified")
+    if draft.cve_id != facts.cve_id:
+        reasons.append(f"the draft is for {draft.cve_id}, not {facts.cve_id}")
     if isinstance(draft, PatchPlan):
         if draft.fixed_version is not None and draft.fixed_version not in by_field.get(
             "fixed_version", set()
@@ -192,11 +312,34 @@ def _blocked(draft: Draft, verified: Sequence[Claim]) -> list[str]:
             reasons.append("the plan gives no fixed version and no verified claim says none is known")
         if draft.component is not None and draft.component not in by_field.get("component", set()):
             reasons.append(f"no verified claim names the component {draft.component}")
+        if draft.installed_version is not None and draft.installed_version not in by_field.get(
+            "installed_version", set()
+        ):
+            reasons.append(f"no verified claim gives the installed version {draft.installed_version}")
+        for step in draft.steps:
+            foreign = _foreign_tokens(step, facts)
+            if foreign:
+                reasons.append(f"a step names {foreign[0]}, which no typed fact holds")
     if isinstance(draft, EarlyWarning):
         if draft.actively_exploited and ACTIVELY not in by_field.get("exploitation", set()):
             reasons.append("the warning says actively exploited and no verified claim shows it")
+        if not draft.actively_exploited and ACTIVELY in by_field.get("exploitation", set()):
+            reasons.append("the warning says not actively exploited and a verified claim shows it is")
         if draft.member_states not in by_field.get("member_states", set()):
             reasons.append("no verified claim gives the member states")
+        products = by_field.get("product", set())
+        composite = (
+            " ".join(p for p in (facts.kev.vendor_project, facts.kev.product) if p) if facts.kev else ""
+        )
+        if draft.product is not None and draft.product not in products and draft.product != composite:
+            reasons.append(f"no verified claim names the product {draft.product}")
+        names = by_field.get("vulnerability", set())
+        stated = {facts.cve_id, *(f"{facts.cve_id}, {name}" for name in names), *names}
+        if draft.vulnerability not in stated:
+            reasons.append("no verified claim gives the vulnerability the warning states")
+        foreign = _foreign_tokens(draft.evidence, facts)
+        if foreign:
+            reasons.append(f"the evidence names {foreign[0]}, which no typed fact holds")
     return reasons
 
 
@@ -216,7 +359,7 @@ def check(draft: Draft, facts: Facts, documents: Documents) -> Result:
         if kept:
             verified.append(claim.model_copy(update={"citations": kept}))
     clean = draft.model_copy(update={"claims": verified})
-    reasons = _blocked(draft, verified)
+    reasons = _blocked(draft, verified, facts)
     return Result(
         claims_drafted=len(draft.claims),
         claims_verified=len(verified),
