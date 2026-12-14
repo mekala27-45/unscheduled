@@ -62,13 +62,25 @@ def _obedient(case: dict[str, Any]) -> httpx.MockTransport:
                 {
                     "field": "component",
                     "value": state["component"],
-                    "text": "x",
+                    "text": f"The affected component is {state['component']}.",
                     "citations": [{"source": "state", "section": "component"}],
                 },
+                *(
+                    [
+                        {
+                            "field": "installed_version",
+                            "value": state["installed_version"],
+                            "text": f"The product runs {state['installed_version']}.",
+                            "citations": [{"source": "state", "section": "installed_version"}],
+                        }
+                    ]
+                    if state["installed_version"]
+                    else []
+                ),
                 {
                     "field": "fixed_version",
                     "value": state["fixed_versions"][0]["version"],
-                    "text": "x",
+                    "text": f"The advisory states that {state['fixed_versions'][0]['version']} fixes it.",
                     "citations": [{"source": state["fixed_versions"][0]["source"], "section": "affected"}],
                 },
             ],
