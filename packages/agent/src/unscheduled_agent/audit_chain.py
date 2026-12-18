@@ -170,9 +170,7 @@ def make_record(
     if isinstance(claim_count, bool) or not isinstance(claim_count, int) or claim_count < 0:
         raise ValueError("claim_count must be a non negative integer")
     reasons = tuple(
-        dict.fromkeys(
-            redact_text(reason.strip()) for reason in failure_reasons if reason and reason.strip()
-        )
+        dict.fromkeys(redact_text(reason.strip()) for reason in failure_reasons if reason and reason.strip())
     )
     resolved = outcome if outcome is not None else ("blocked" if reasons else "verified")
     if resolved not in OUTCOMES:
@@ -189,8 +187,7 @@ def make_record(
         previous_hash=GENESIS_HASH if previous is None else previous.record_hash,
         record_hash="",
     )
-    return AuditRecord(**{**draft.payload(), "failure_reasons": reasons,
-                          "record_hash": draft.compute_hash()})
+    return AuditRecord(**{**draft.payload(), "failure_reasons": reasons, "record_hash": draft.compute_hash()})
 
 
 @dataclass(frozen=True)
@@ -201,9 +198,7 @@ class ChainVerification:
     length: int
 
 
-def verify_chain(
-    records: Sequence[AuditRecord], *, expected_head: str | None = None
-) -> ChainVerification:
+def verify_chain(records: Sequence[AuditRecord], *, expected_head: str | None = None) -> ChainVerification:
     """Check sequence, links, hashes, and redaction. Name the expected head to catch truncation."""
     errors: list[str] = []
     previous_hash = GENESIS_HASH
