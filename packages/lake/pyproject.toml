@@ -8,7 +8,7 @@ dependencies = [
   "unscheduled-core",
   "unscheduled-sources",
   "unscheduled-match",
-  "duckdb==2.0.0",
+  "duckdb==2.0.1",
   "polars>=2.1",
   "pyarrow>=20.0",
   "dbt-core==1.12.7",
