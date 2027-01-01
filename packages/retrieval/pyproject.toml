@@ -16,7 +16,7 @@ dependencies = [
 # the API's container image carries neither DuckDB nor the tokenizer unless the frozen configuration
 # needs the encoder.
 [project.optional-dependencies]
-corpus = ["duckdb==2.0.0", "tokenizers==0.23.3", "httpx>=0.28", "pyyaml>=6.0"]
+corpus = ["duckdb==2.0.1", "tokenizers==0.23.3", "httpx>=0.28", "pyyaml>=6.0"]
 embed = ["tokenizers==0.23.3", "onnxruntime==1.32.0", "httpx>=0.28", "pyyaml>=6.0"]
 
 [build-system]
